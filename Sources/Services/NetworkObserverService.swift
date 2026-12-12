@@ -9,19 +9,19 @@ import Network
 import Foundation
 import Combine
 
-// V3_LOCAL_VPN_WIFI_OBSERVATION_BEGIN
-// Local VPN admission asks whether a Wi-Fi-specific path is available, not
-// whether the default route currently uses Wi-Fi. No callback starts transport.
-final class LocalVPNWiFiObservation: @unchecked Sendable {
+// V3_VENDOR_NEUTRAL_NETWORK_PATH_OBSERVATION_BEGIN
+// Observe any usable system path. WireGuard and AmneziaWG are managed by
+// separate Network Extension providers; readiness must not require Wi-Fi.
+final class NetworkPathObservation: @unchecked Sendable {
     struct Snapshot {
         let generation: UInt64
         let observed: Bool
         let status: String
-        let usesWiFi: Bool
-        var satisfied: Bool { observed && status == "satisfied" && usesWiFi }
+        var satisfied: Bool { observed && status == "satisfied" }
     }
+
     private let lock = NSRecursiveLock()
-    private let queue = DispatchQueue(label: "net.local-vpn-wifi")
+    private let queue = DispatchQueue(label: "net.path-observation")
     private var monitor: NWPathMonitor?
     private var generation: UInt64 = 0
     private var received = false
@@ -42,10 +42,9 @@ final class LocalVPNWiFiObservation: @unchecked Sendable {
         generation &+= 1
         received = false
         let token = generation
-        let next = NWPathMonitor(requiredInterfaceType: .wifi)
+        let next = NWPathMonitor()
         monitor = next
         next.pathUpdateHandler = { [weak self] _ in self?.receivedUpdate(generation: token) }
-        // Network.framework delivers callbacks on queue, never inline here.
         next.start(queue: queue)
     }
 
@@ -71,17 +70,15 @@ final class LocalVPNWiFiObservation: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard let monitor, received else {
-            return Snapshot(generation: generation, observed: false, status: "unknown", usesWiFi: false)
+            return Snapshot(generation: generation, observed: false, status: "unknown")
         }
-        // Never retain a prior true observation after the monitored path changes.
         let path = monitor.currentPath
-        return Snapshot(generation: generation, observed: true,
-                        status: Self.statusName(path.status), usesWiFi: path.usesInterfaceType(.wifi))
+        return Snapshot(generation: generation, observed: true, status: Self.statusName(path.status))
     }
 
     deinit { stop() }
 }
-// V3_LOCAL_VPN_WIFI_OBSERVATION_END
+// V3_VENDOR_NEUTRAL_NETWORK_PATH_OBSERVATION_END
 
 final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Sendable {
 
@@ -97,7 +94,7 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
     let proxyServer: UsbmuxdProxyServer
 
     private let monitor = NWPathMonitor()
-    private let localVPNWiFi = LocalVPNWiFiObservation()
+    private let networkPath = NetworkPathObservation()
     private let queue = DispatchQueue(label: "net.monitor")
     private let state = State()
     private let endpointRefresh = EndpointRefreshTransaction()
@@ -130,7 +127,7 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
             guard !value.started else { return nil }
             value.lifecycle &+= 1
             value.started = true
-            localVPNWiFi.start()
+            networkPath.start()
             return value.lifecycle
         }
         guard let admittedLifecycle else {
@@ -285,7 +282,7 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
     func stop() async -> Bool {
         let stopped = await state.with { value -> (Bool, Task<Void, Never>?) in
             value.lifecycle &+= 1 // Invalidate in-flight publication, not its other waiters.
-            localVPNWiFi.stop()
+            networkPath.stop()
             let wasStarted = value.started
             value.started = false
             let task = value.observationTask
@@ -304,11 +301,11 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
         return true
     }
     
-    var localVPNWiFiSnapshot: LocalVPNWiFiObservation.Snapshot { localVPNWiFi.snapshot() }
+    var networkPathSnapshot: NetworkPathObservation.Snapshot { networkPath.snapshot() }
 
-    func logReadinessWiFiObservation(_ local: LocalVPNWiFiObservation.Snapshot) {
+    func logReadinessNetworkPathObservation(_ snapshot: NetworkPathObservation.Snapshot) {
         let path = monitor.currentPath
-        debugLog("[V3_WIFI_READINESS] default_status=\(LocalVPNWiFiObservation.statusName(path.status)) default_wifi=\(path.usesInterfaceType(.wifi)) local_status=\(local.status) local_wifi=\(local.usesWiFi) local_observed=\(local.observed)")
+        debugLog("[V3_NETWORK_PATH_READINESS] default_status=\(NetworkPathObservation.statusName(path.status)) default_satisfied=\(path.status == .satisfied) observed=\(snapshot.observed) path_satisfied=\(snapshot.satisfied)")
     }
 
     var isWifiSatisfied: Bool {
