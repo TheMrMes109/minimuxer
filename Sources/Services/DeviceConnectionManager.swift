@@ -13,6 +13,12 @@ internal import DeviceGatewayAPI
 internal struct ReachableTunnelEndpoint: Hashable, Sendable {
     let interfaceName: String
     let ip: String
+
+    static func unique(from endpoints: [ReachableTunnelEndpoint]) -> ReachableTunnelEndpoint? {
+        let distinct = Set(endpoints)
+        guard distinct.count == 1 else { return nil }
+        return distinct.first
+    }
 }
 
 actor DeviceConnectionManager {
@@ -242,11 +248,11 @@ actor DeviceConnectionManager {
             return results
         }
 
-        let endpoints = Set(reachable.map {
+        let endpoint = ReachableTunnelEndpoint.unique(from: reachable.map {
             ReachableTunnelEndpoint(interfaceName: $0.tunnel.name, ip: $0.ip)
         })
 
-        guard endpoints.count == 1, let endpoint = endpoints.first,
+        guard let endpoint,
               let selected = reachable.first(where: {
                   $0.tunnel.name == endpoint.interfaceName && $0.ip == endpoint.ip
               }) else {
