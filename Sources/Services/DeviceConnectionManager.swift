@@ -10,6 +10,17 @@ import Foundation
 internal import MinimuxerCommon
 internal import DeviceGatewayAPI
 
+internal struct ReachableTunnelEndpoint: Hashable, Sendable {
+    let interfaceName: String
+    let ip: String
+
+    static func unique(from endpoints: [ReachableTunnelEndpoint]) -> ReachableTunnelEndpoint? {
+        let distinct = Set(endpoints)
+        guard distinct.count == 1 else { return nil }
+        return distinct.first
+    }
+}
+
 actor DeviceConnectionManager {
     // Binding replacement and mutable preference values both identify a scan.
     struct ConfigurationIdentity: Equatable, Sendable {
@@ -239,27 +250,40 @@ actor DeviceConnectionManager {
     }
 
     private func resolveLocalVPNTunnel(from interfaces: Set<NetInfo>) async -> (tunnel: TunnelNetInfo?, candidatePeer: CandidatePeer?, isReachable: Bool) {
-        // pick all candidate peer ips
         let candidates = Self.resolveCandidatePeers(from: interfaces)
         guard !candidates.isEmpty else { return (nil, nil, false) }
 
-        // parallelized tcp service port probing on all candidate ips
-        let resolved = await withTaskGroup(of: CandidatePeer?.self, returning: CandidatePeer?.self) { group in
+        // Probe every candidate. Returning the first successful task makes the
+        // selected tunnel depend on scheduling when more than one VPN is active.
+        let reachable = await withTaskGroup(of: CandidatePeer?.self, returning: [CandidatePeer].self) { group in
             for candidate in candidates {
                 group.addTask { await self.tcpProbe(candidate.ip) ? candidate : nil }
             }
-            for await case let candidate? in group {
-                group.cancelAll()
-                return candidate
+
+            var results: [CandidatePeer] = []
+            for await candidate in group {
+                if let candidate {
+                    results.append(candidate)
+                }
             }
-            return nil
+            return results
         }
 
-        if let resolved {
-            return (resolved.tunnel, resolved, true)
+        let endpoint = ReachableTunnelEndpoint.unique(from: reachable.map {
+            ReachableTunnelEndpoint(interfaceName: $0.tunnel.name, ip: $0.ip)
+        })
+
+        guard let endpoint,
+              let selected = reachable.first(where: {
+                  $0.tunnel.name == endpoint.interfaceName && $0.ip == endpoint.ip
+              }) else {
+            if !reachable.isEmpty {
+                debugLog("[minimuxer] [iface] multiple reachable VPN endpoints detected; refusing ambiguous tunnel selection")
+            }
+            return (nil, nil, false)
         }
 
-        return (nil, nil, false)
+        return (selected.tunnel, selected, true)
     }
 
     private static func isValidCandidatePeer(_ ip: String, for tunnel: TunnelNetInfo) -> Bool {
