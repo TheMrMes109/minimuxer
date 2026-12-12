@@ -28,3 +28,36 @@ final class VPNEndpointSelectionTests: XCTestCase {
         XCTAssertNil(ReachableTunnelEndpoint.unique(from: []))
     }
 }
+
+
+final class NetworkPathReadinessTests: XCTestCase {
+    func testSatisfiedDefaultPathIsAcceptedWithoutInterfaceTypeRequirement() {
+        let snapshot = NetworkPathObservation.Snapshot(
+            generation: 1,
+            observed: true,
+            status: "satisfied"
+        )
+
+        XCTAssertTrue(snapshot.satisfied)
+    }
+
+    func testPathIsNotReadyBeforeFirstObservation() {
+        let snapshot = NetworkPathObservation.Snapshot(
+            generation: 1,
+            observed: false,
+            status: "unknown"
+        )
+
+        XCTAssertFalse(snapshot.satisfied)
+    }
+
+    func testUnsatisfiedSystemPathIsRejected() {
+        let snapshot = NetworkPathObservation.Snapshot(
+            generation: 1,
+            observed: true,
+            status: "unsatisfied"
+        )
+
+        XCTAssertFalse(snapshot.satisfied)
+    }
+}
