@@ -10,7 +10,32 @@ import Foundation
 internal import MinimuxerCommon
 internal import DeviceGatewayAPI
 
+internal struct ReachableTunnelEndpoint: Hashable, Sendable {
+    let interfaceName: String
+    let ip: String
+
+    static func unique(from endpoints: [ReachableTunnelEndpoint]) -> ReachableTunnelEndpoint? {
+        let distinct = Set(endpoints)
+        guard distinct.count == 1 else { return nil }
+        return distinct.first
+    }
+}
+
 actor DeviceConnectionManager {
+    // Binding replacement and mutable preference values both identify a scan.
+    struct ConfigurationIdentity: Equatable, Sendable {
+        let generation: UInt64
+        let mode: DeviceConnectionMode
+        let overridePeer: String
+        let remotePeer: String
+    }
+    private var configurationGeneration: UInt64 = 0
+    func configurationIdentity() -> ConfigurationIdentity {
+        .init(generation: configurationGeneration, mode: getPreferredConnectionMode(),
+              overridePeer: connectionConfigCache?.getOverrideTunnelPeerIp() ?? "",
+              remotePeer: connectionConfigCache?.getRemoteServerIp() ?? "")
+    }
+
     let deviceProvider: DeviceProvider
     var gateway: any DeviceGatewayAPI {
         deviceProvider.gateway
@@ -47,6 +72,7 @@ actor DeviceConnectionManager {
     }
 
     func bindConnectionConfig(_ binding: ConnectionConfigBinding) {
+        configurationGeneration &+= 1
         connectionConfigCache = binding
         // ensure started if not started already
         let connectionMode = binding.getConnectionMode()
@@ -68,6 +94,7 @@ actor DeviceConnectionManager {
             debugLog("[minimuxer] [iface] tcpProbe skipped — IP is nil or empty")
             return false
         }
+        let configuration = configurationIdentity()
         let currentProtocol = gateway.pairingFileType
         let currentPort = gateway.servicePort
         var reachable = NetworkUtils.testTCP(ip: ip, port: currentPort, timeoutMs: deviceProbeTimeout)
@@ -75,6 +102,7 @@ actor DeviceConnectionManager {
         if !reachable, let resolver = connectionConfigCache?.resolveServicePort {
             let current = ServicePort(protocolType: currentProtocol, port: currentPort)
             let resolved = await resolver(current)
+            guard configurationIdentity() == configuration else { return false }
 
             if resolved.port != currentPort {
                 // retry probe after resolving new target port
@@ -91,6 +119,7 @@ actor DeviceConnectionManager {
 
     @discardableResult
     func refresh(quietScan: Bool = false) async -> Bool {
+        let configuration = configurationIdentity()
         let connectionMode = getPreferredConnectionMode()
         defer { lastConnectionMode = connectionMode }
 
@@ -113,6 +142,7 @@ actor DeviceConnectionManager {
                 interfacesCache = NetworkIfaceScanner.scan(quiet: quietScan)
                 
                 let (resolvedTunnel, candidatePeer, isDerivedReachable) = await resolveLocalVPNTunnel(from: interfacesCache)
+                guard configurationIdentity() == configuration else { return false }
                 vpnIface = resolvedTunnel
                 reportedPeerIp = resolvedTunnel?.linkLayerDestinationIP?.v4?.host
                 derivedPeerIp = candidatePeer?.ip
@@ -122,6 +152,7 @@ actor DeviceConnectionManager {
                 let rawOverrideIp = connectionConfigCache?.getOverrideTunnelPeerIp()
                 overridePeerIp = (rawOverrideIp?.isEmpty ?? true) ? nil : rawOverrideIp
                 isOverridePeerIpReachable = await tcpProbe(overridePeerIp)
+                guard configurationIdentity() == configuration else { return false }
             
                 let isOverrideIpUnchanged = lastOverrideIp == overridePeerIp
                 let isDerivedIpUnchanged = lastDerivedPeer == derivedPeerIp && lastDerivedPeerMask == derivedPeerSubnetMask
@@ -168,6 +199,7 @@ actor DeviceConnectionManager {
                 let rawServerIp = connectionConfigCache?.getRemoteServerIp()
                 let serverIp = (rawServerIp?.isEmpty ?? true) ? nil : rawServerIp
                 let reachable = await tcpProbe(serverIp)
+                guard configurationIdentity() == configuration else { return false }
                 if self.lastConnectionMode == connectionMode && serverIp == remoteServerIp && reachable == isRemoteServerIpReachable {
                     debugLog("[minimuxer] [iface] no remote server state changes detected, skipping refresh")
                     return false
@@ -218,27 +250,40 @@ actor DeviceConnectionManager {
     }
 
     private func resolveLocalVPNTunnel(from interfaces: Set<NetInfo>) async -> (tunnel: TunnelNetInfo?, candidatePeer: CandidatePeer?, isReachable: Bool) {
-        // pick all candidate peer ips
         let candidates = Self.resolveCandidatePeers(from: interfaces)
         guard !candidates.isEmpty else { return (nil, nil, false) }
 
-        // parallelized tcp service port probing on all candidate ips
-        let resolved = await withTaskGroup(of: CandidatePeer?.self, returning: CandidatePeer?.self) { group in
+        // Probe every candidate. Returning the first successful task makes the
+        // selected tunnel depend on scheduling when more than one VPN is active.
+        let reachable = await withTaskGroup(of: CandidatePeer?.self, returning: [CandidatePeer].self) { group in
             for candidate in candidates {
                 group.addTask { await self.tcpProbe(candidate.ip) ? candidate : nil }
             }
-            for await case let candidate? in group {
-                group.cancelAll()
-                return candidate
+
+            var results: [CandidatePeer] = []
+            for await candidate in group {
+                if let candidate {
+                    results.append(candidate)
+                }
             }
-            return nil
+            return results
         }
 
-        if let resolved {
-            return (resolved.tunnel, resolved, true)
+        let endpoint = ReachableTunnelEndpoint.unique(from: reachable.map {
+            ReachableTunnelEndpoint(interfaceName: $0.tunnel.name, ip: $0.ip)
+        })
+
+        guard let endpoint,
+              let selected = reachable.first(where: {
+                  $0.tunnel.name == endpoint.interfaceName && $0.ip == endpoint.ip
+              }) else {
+            if !reachable.isEmpty {
+                debugLog("[minimuxer] [iface] multiple reachable VPN endpoints detected; refusing ambiguous tunnel selection")
+            }
+            return (nil, nil, false)
         }
 
-        return (nil, nil, false)
+        return (selected.tunnel, selected, true)
     }
 
     private static func isValidCandidatePeer(_ ip: String, for tunnel: TunnelNetInfo) -> Bool {

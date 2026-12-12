@@ -34,7 +34,7 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../Common"),
-        .package(url: "https://github.com/mahee96/RemotePairingKit.git", branch: "main")
+        .package(path: "../GeneratedDependencies/RemotePairingKit")
 //        .package(path: "../../../../local/RemotePairingKit")
     ],
     targets: [
@@ -65,13 +65,15 @@ let package = Package(
             path: ".",
             exclude: [
                 "idevice",
-                "libimobiledevice"
+                "libimobiledevice",
+                "ProvisioningCMSCore"
             ],
             sources: [
                 "BaseDeviceGateway.swift",
                 "DeviceGatewayAPI.swift",
                 "DeviceGatewayError.swift",
-                "DeviceGatewayLogging.swift"
+                "DeviceGatewayLogging.swift",
+                "InstalledProfileReadback.swift"
             ]
         ),
 
@@ -86,6 +88,14 @@ let package = Package(
             path: "idevice"
         ),
 
+        // C-only CMS verifier, using the existing pinned OpenSSL product.
+        .target(
+            name: "ProvisioningCMSCore",
+            dependencies: [.product(name: "OpenSSL", package: "RemotePairingKit")],
+            path: "ProvisioningCMSCore",
+            publicHeadersPath: "include"
+        ),
+
         // Dynamic Libimobiledevice Target
         .target(
             name: "LibimobiledeviceGateway",
@@ -93,6 +103,7 @@ let package = Package(
                 "DeviceGatewayAPI",
                 .product(name: "MinimuxerCommon", package: "Common"),
                 "libimobiledevice",
+                "ProvisioningCMSCore",
                 .product(name: "OpenSSL",   package: "RemotePairingKit"),
                 .product(name: "RPPairing", package: "RemotePairingKit")
             ],

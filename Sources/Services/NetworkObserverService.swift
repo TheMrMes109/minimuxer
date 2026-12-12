@@ -9,6 +9,77 @@ import Network
 import Foundation
 import Combine
 
+// V3_VENDOR_NEUTRAL_NETWORK_PATH_OBSERVATION_BEGIN
+// Observe any usable system path. WireGuard and AmneziaWG are managed by
+// separate Network Extension providers; readiness must not require Wi-Fi.
+final class NetworkPathObservation: @unchecked Sendable {
+    struct Snapshot {
+        let generation: UInt64
+        let observed: Bool
+        let status: String
+        var satisfied: Bool { observed && status == "satisfied" }
+    }
+
+    private let lock = NSRecursiveLock()
+    private let queue = DispatchQueue(label: "net.path-observation")
+    private var monitor: NWPathMonitor?
+    private var generation: UInt64 = 0
+    private var received = false
+
+    static func statusName(_ status: NWPath.Status) -> String {
+        switch status {
+        case .satisfied: return "satisfied"
+        case .unsatisfied: return "unsatisfied"
+        case .requiresConnection: return "requiresConnection"
+        @unknown default: return "unknown"
+        }
+    }
+
+    func start() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard monitor == nil else { return }
+        generation &+= 1
+        received = false
+        let token = generation
+        let next = NWPathMonitor()
+        monitor = next
+        next.pathUpdateHandler = { [weak self] _ in self?.receivedUpdate(generation: token) }
+        next.start(queue: queue)
+    }
+
+    private func receivedUpdate(generation token: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard monitor != nil, generation == token else { return }
+        received = true
+    }
+
+    func stop() {
+        lock.lock()
+        defer { lock.unlock() }
+        generation &+= 1
+        received = false
+        let previous = monitor
+        monitor = nil
+        previous?.pathUpdateHandler = nil
+        previous?.cancel()
+    }
+
+    func snapshot() -> Snapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let monitor, received else {
+            return Snapshot(generation: generation, observed: false, status: "unknown")
+        }
+        let path = monitor.currentPath
+        return Snapshot(generation: generation, observed: true, status: Self.statusName(path.status))
+    }
+
+    deinit { stop() }
+}
+// V3_VENDOR_NEUTRAL_NETWORK_PATH_OBSERVATION_END
+
 final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Sendable {
 
     var onNetworkChanged: (() async -> Void)?
@@ -23,8 +94,12 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
     let proxyServer: UsbmuxdProxyServer
 
     private let monitor = NWPathMonitor()
+    private let networkPath = NetworkPathObservation()
     private let queue = DispatchQueue(label: "net.monitor")
     private let state = State()
+    private let endpointRefresh = EndpointRefreshTransaction()
+    private var publishedConfiguration: DeviceConnectionManager.ConfigurationIdentity?
+    private var publishedLifecycle: UInt64?
 
     init(
         connectionManager: DeviceConnectionManager,
@@ -38,6 +113,7 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
     
     private actor State {
         var started = false
+        var lifecycle: UInt64 = 0
         var observationTask: Task<Void, Never>? = nil
         
         func with<T>(_ body: (isolated State) throws -> T) rethrows -> T {
@@ -47,13 +123,18 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
 
     @discardableResult
     func start() async -> Bool {
-        let alreadyStarted = await state.with { $0.started }
-        guard !alreadyStarted else {
+        let admittedLifecycle = await state.with { value -> UInt64? in
+            guard !value.started else { return nil }
+            value.lifecycle &+= 1
+            value.started = true
+            networkPath.start()
+            return value.lifecycle
+        }
+        guard let admittedLifecycle else {
             verboseLog("[minimuxer] [net] monitor already started")
             return false
         }
 
-        await state.with { $0.started = true }
         verboseLog("[minimuxer] [net] monitor started")
 
         let paths = AsyncStream<NWPath> { [weak self] continuation in
@@ -75,7 +156,10 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
                 await self?.handleNetworkChange()
             }
         }
-        await state.with { $0.observationTask = task }
+        await state.with { value in
+            guard value.started, value.lifecycle == admittedLifecycle else { task.cancel(); return }
+            value.observationTask = task
+        }
 
         return true
     }
@@ -89,19 +173,29 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
     }
     
     func refreshEndpoint() async {
+        _ = await refreshEndpointValidated()
+    }
+
+    func refreshEndpointValidated() async -> Bool {
+        await endpointRefresh.run { [self] in await refreshEndpointTransaction() }
+    }
+
+    private func refreshEndpointTransaction() async -> Bool {
+        let lifecycle = await state.with { $0.lifecycle }
         let manager = self.connectionManager
         verboseLog("[minimuxer] [net] refreshing interfaces list and peers")
+        let configuration = await manager.configurationIdentity()
         let ifacesChanged = await manager.refresh()
+        guard await manager.configurationIdentity() == configuration,
+              await state.with({ $0.lifecycle }) == lifecycle else { return false }
         
-        guard ifacesChanged else {
-            return
-        }
+        if !ifacesChanged && publishedConfiguration == configuration && publishedLifecycle == lifecycle { return true }
         
         let connectionMode = await manager.getPreferredConnectionMode()
         switch connectionMode {
             case .notConfigured:
                 debugLog("[minimuxer] [net] connection mode not configured. skipping endpoint update...")
-                return
+                return true
                 
             case .localVPN:
                 verboseLog("[minimuxer] [net] retrive the first uTun vpn interface info")
@@ -127,18 +221,15 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
 
                     if let peer = effectiveIp {
                         verboseLog("[minimuxer] [net] update device IP with effective tunnel peer: '\(effectivePeer)'")
-                        await self.endpoint.update(peer)
-                        self.proxyServer.notifyDeviceAttached(tunnelPeerIp: peer)
+                        guard await publishEndpoint(peer, configuration: configuration, lifecycle: lifecycle) else { return false }
                     } else {
                         verboseLog("[minimuxer] [net] peer not available for \(info.name)")
-                        await self.endpoint.clear()
-                        self.proxyServer.notifyDeviceDetached()
+                        guard await publishEndpoint(nil, configuration: configuration, lifecycle: lifecycle) else { return false }
                     }
 
                 } else {
                     verboseLog("[minimuxer] [net] no local VPN interface detected")
-                    await self.endpoint.clear()
-                    self.proxyServer.notifyDeviceDetached()
+                    guard await publishEndpoint(nil, configuration: configuration, lifecycle: lifecycle) else { return false }
                 }
             
             case .remoteServer:
@@ -150,39 +241,73 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
                     
                     """)
                     if isReachable {
-                        await self.endpoint.update(remoteIp)
-                        self.proxyServer.notifyDeviceAttached(tunnelPeerIp: remoteIp)
+                        guard await publishEndpoint(remoteIp, configuration: configuration, lifecycle: lifecycle) else { return false }
                     } else {
-                        await self.endpoint.clear()
-                        self.proxyServer.notifyDeviceDetached()
+                        guard await publishEndpoint(nil, configuration: configuration, lifecycle: lifecycle) else { return false }
                     }
                 } else {
                     verboseLog("[minimuxer] [net] remote server endpoint unreachable")
-                    await self.endpoint.clear()
-                    self.proxyServer.notifyDeviceDetached()
+                    guard await publishEndpoint(nil, configuration: configuration, lifecycle: lifecycle) else { return false }
                 }
             }
+        guard await manager.configurationIdentity() == configuration,
+              await state.with({ $0.lifecycle }) == lifecycle else { return false }
+        publishedConfiguration = configuration
+        publishedLifecycle = lifecycle
+        return true
     }
     
+    private func publishEndpoint(_ peer: String?, configuration: DeviceConnectionManager.ConfigurationIdentity, lifecycle: UInt64) async -> Bool {
+        guard await connectionManager.configurationIdentity() == configuration,
+              await state.with({ $0.lifecycle }) == lifecycle else { return false }
+        if let peer { await endpoint.update(peer) } else { await endpoint.clear() }
+        guard await connectionManager.configurationIdentity() == configuration,
+              await state.with({ $0.lifecycle }) == lifecycle else {
+            await endpoint.clear()
+            proxyServer.notifyDeviceDetached()
+            return false
+        }
+        // Serialize the final synchronous notification against stop's epoch bump.
+        let published = await state.with { value in
+            guard value.lifecycle == lifecycle else { return false }
+            if let peer { self.proxyServer.notifyDeviceAttached(tunnelPeerIp: peer) }
+            else { self.proxyServer.notifyDeviceDetached() }
+            return true
+        }
+        if !published { await endpoint.clear() }
+        return published
+    }
+
     @discardableResult
     func stop() async -> Bool {
-        let isStarted = await state.with { $0.started }
-        guard isStarted else {
+        let stopped = await state.with { value -> (Bool, Task<Void, Never>?) in
+            value.lifecycle &+= 1 // Invalidate in-flight publication, not its other waiters.
+            networkPath.stop()
+            let wasStarted = value.started
+            value.started = false
+            let task = value.observationTask
+            value.observationTask = nil
+            return (wasStarted, task)
+        }
+        guard stopped.0 else {
             verboseLog("[minimuxer] [net] monitor already stopped")
             return false
         }
 
         self.monitor.cancel()
-        await state.with {
-            $0.observationTask?.cancel()
-            $0.observationTask = nil
-            $0.started = false
-        }
+        stopped.1?.cancel()
         
         verboseLog("[minimuxer] [net] monitor stopped")
         return true
     }
     
+    var networkPathSnapshot: NetworkPathObservation.Snapshot { networkPath.snapshot() }
+
+    func logReadinessNetworkPathObservation(_ snapshot: NetworkPathObservation.Snapshot) {
+        let path = monitor.currentPath
+        debugLog("[V3_NETWORK_PATH_READINESS] default_status=\(NetworkPathObservation.statusName(path.status)) default_satisfied=\(path.status == .satisfied) observed=\(snapshot.observed) path_satisfied=\(snapshot.satisfied)")
+    }
+
     var isWifiSatisfied: Bool {
         let path = monitor.currentPath
         return path.status == .satisfied && path.usesInterfaceType(.wifi)
